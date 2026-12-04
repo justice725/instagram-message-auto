@@ -1,4 +1,4 @@
-// livelihood_tody 인스타 댓글 → 공개 답글 · 여는 DM · 팔로우 확인 · 링크 DM (Meta 웹훅, Cloudflare Worker)
+// livelihood_tody 인스타 댓글 → 공개 답글 · 팔로우 확인 → (팔로워) 바로 링크 DM / (아님) 여는 DM → 버튼 답장 시 다시 확인 · 링크 DM (Meta 웹훅, Cloudflare Worker)
 // 2026-11-26. 비밀 값(IG_TOKEN, APP_SECRET, VERIFY_TOKEN)은 Cloudflare 설정에만 있고 코드·저장소에는 없음.
 // 규칙(릴스별 문구·링크)은 rules.json — 이 PC의 인스타/댓글DM_규칙.json 에서 토큰 없이 만들어 올림.
 import RULES from "../rules.json";
@@ -59,15 +59,21 @@ async function onComment(env, v) {
   await env.STATE.put(`n:${rule.name}`, String(n + 1));
   const reply = rule.public_replies[n % rule.public_replies.length];
   const r1 = await graph(env, "POST", `${cid}/replies`, { message: reply });
-  const r2 = await sendDM(env, { comment_id: cid }, {
-    text: rule.opening_dm,
-    quick_replies: [{ content_type: "text", title: rule.button, payload: `FOLLOWED:${rule.name}` }],
-  });
+  // 2026-12-04 사용자 지시: 댓글 단 사람이 팔로워인지 먼저 확인 → 팔로워면 바로 링크 DM, 아니면(또는 확인 불가) 지금처럼 팔로우 안내 DM
+  let following = null;
+  if (from.id) {
+    const f = await graph(env, "GET", from.id, { fields: "is_user_follow_business" });
+    following = f.ok && "is_user_follow_business" in f.data ? !!f.data.is_user_follow_business : null;
+  }
+  const direct = following === true;
+  const r2 = await sendDM(env, { comment_id: cid }, direct
+    ? { text: `${rule.link_dm}\n${rule.link_url}` }
+    : { text: rule.opening_dm, quick_replies: [{ content_type: "text", title: rule.button, payload: `FOLLOWED:${rule.name}` }] });
   if (from.id && r2.ok) {
-    await env.STATE.put(`p:${from.id}`, JSON.stringify({ rule: rule.name, user: from.username, at: Date.now(), link: false, nudged: 0 }), { expirationTtl: 60 * 60 * 24 * 2 });
+    await env.STATE.put(`p:${from.id}`, JSON.stringify({ rule: rule.name, user: from.username, at: Date.now(), link: direct, nudged: 0 }), { expirationTtl: 60 * 60 * 24 * 2 });
   }
   const ext = OWN.has(from.username) ? "" : "[외부] ";
-  await log(env, `${ext}[${rule.name}] @${from.username} 공개답글 ${r1.ok ? "OK" : "실패 " + JSON.stringify(r1.data).slice(0, 160)} · 여는DM ${r2.ok ? "OK" : "실패 " + JSON.stringify(r2.data).slice(0, 160)}`);
+  await log(env, `${ext}[${rule.name}] @${from.username} 공개답글 ${r1.ok ? "OK" : "실패 " + JSON.stringify(r1.data).slice(0, 160)} · 팔로우=${following} · ${direct ? "바로 링크DM" : "여는DM"} ${r2.ok ? "OK" : "실패 " + JSON.stringify(r2.data).slice(0, 160)}`);
 }
 
 async function onMessage(env, m) {
